@@ -284,6 +284,80 @@ async def test_run_verify_mixed_hosts_exits_1(verify_config) -> None:
     assert rc == 1
 
 
+@pytest.mark.asyncio
+async def test_run_verify_foreign_host_exits_1_without_token_traffic(
+    verify_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An issue URL on a host other than config.github.host must be
+    # rejected before any token-bearing client or clone is created —
+    # otherwise the operator scan token is delivered to that host
+    # (CWE-441 confused deputy).
+    def _boom_make_client(*a, **k):  # pragma: no cover - must not run
+        raise AssertionError("token-bearing client opened for a foreign host")
+
+    def _boom_clone(*a, **k):  # pragma: no cover - must not run
+        raise AssertionError("clone attempted against a foreign host")
+
+    monkeypatch.setattr(verify_module, "make_client", _boom_make_client)
+    monkeypatch.setattr(verify_module, "clone_target_repo", _boom_clone)
+
+    rc = await verify_module.run_verify(
+        config=verify_config,
+        issue_urls=["https://evil.example.com/org/repo/issues/42"],
+        commit=None,
+        scratch_base_dir=None,
+        no_post=True,
+        no_reopen=False,
+        model_override=None,
+    )
+    assert rc == 1
+
+
+@pytest.mark.asyncio
+async def test_run_verify_configured_host_accepted_case_insensitively(
+    verify_config,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Host comparison is case-insensitive, and the clone gets the
+    # configured host (not the URL-derived spelling) as its
+    # expected-host guard.
+    _mock_rest_calls(respx_mock, {42: _rest_issue(42, _issue_body())})
+    _patch_clone_and_report(monkeypatch, tmp_path)
+    _patch_token_manager(monkeypatch)
+    seen: dict[str, str] = {}
+
+    real_clone = verify_module.clone_target_repo
+
+    def fake_clone_target_repo(repo_url, target_dir, *, commit, **kwargs):
+        seen["github_host"] = kwargs["github_host"]
+        return real_clone(repo_url, target_dir, commit=commit, **kwargs)
+
+    monkeypatch.setattr(verify_module, "clone_target_repo", fake_clone_target_repo)
+
+    async def fake_session(**kwargs):
+        return VerifySessionResult(
+            kind=OutputKind.DISPOSITION,
+            output_path=kwargs["out_dir"] / "verify_disposition.json",
+            parsed=_disposition_for("VULN-001"),
+        )
+
+    monkeypatch.setattr(verify_module, "run_verify_session", fake_session)
+
+    rc = await verify_module.run_verify(
+        config=verify_config,
+        issue_urls=["https://GitHub.COM/org/repo/issues/42"],
+        commit=None,
+        scratch_base_dir=tmp_path / "verify_runs",
+        no_post=True,
+        no_reopen=False,
+        model_override=None,
+    )
+    assert rc == 0
+    assert seen["github_host"] == verify_config.github.host
+
+
 # ---------- homogeneity ----------------------------------------------------
 
 

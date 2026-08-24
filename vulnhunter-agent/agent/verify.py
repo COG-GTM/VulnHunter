@@ -179,8 +179,7 @@ async def run_verify(
         )
         return _EXIT_AUTH_FAILURE
 
-    # Use the first issue's host for all REST/GraphQL calls. All issues
-    # must share the same host (different hosts → different
+    # All issues must share the same host (different hosts → different
     # repositories, which fails the homogeneity check anyway). Per
     # design §14, this is a caller-shape failure that maps to the same
     # exit code as malformed URLs / heterogeneous scans (infra failure,
@@ -191,7 +190,23 @@ async def run_verify(
             "All issue URLs must be on the same host; saw: %s", sorted(hosts)
         )
         return _EXIT_INFRA_FAILURE
-    host = next(iter(hosts))
+
+    # The URL-derived host is untrusted input: every REST/GraphQL call
+    # below rides an httpx client whose default header carries the
+    # operator scan token, and the target-repo clone embeds that token
+    # in the URL. Pin the host to ``github.host`` (as scan mode does)
+    # so a caller-supplied URL can never redirect the credential to an
+    # unconfigured host (CWE-441 confused deputy).
+    url_host = next(iter(hosts))
+    if url_host.casefold() != config.github.host.casefold():
+        logger.error(
+            "Issue URL host %r is not the configured github.host %r; "
+            "refusing to send the scan token to an unconfigured host",
+            url_host,
+            config.github.host,
+        )
+        return _EXIT_INFRA_FAILURE
+    host = config.github.host
 
     verify_ssl = resolve_verify(config.tls)
     async with make_client(scan_token, verify_ssl=verify_ssl) as client:
@@ -309,7 +324,7 @@ async def run_verify(
                 run_dir / "repo",
                 commit=commit,
                 github_token=scan_token,
-                github_host=host,
+                github_host=config.github.host,
                 timeout_seconds=config.verify.clone_timeout_seconds,
             )
         except ResolveError as exc:
@@ -902,11 +917,11 @@ async def _preflight_clone_requests(
         {"requested_sources": references},
         state=state,
         github_token=get_github_token("scan", config),
-        github_host=host,
+        github_host=config.github.host,
         timeout_seconds=config.verify.clone_timeout_seconds,
         additional_repos_dir=run_dir / "additional_repos",
         aliases=config.verify.repo_aliases,
-        allowed_hosts=(host, *config.verify.allowed_clone_hosts),
+        allowed_hosts=(config.github.host, *config.verify.allowed_clone_hosts),
         allowed_token_path_prefixes=authorized_token_path_prefixes(
             config.verify.repo_aliases, config.verify.token_path_prefixes
         ),
