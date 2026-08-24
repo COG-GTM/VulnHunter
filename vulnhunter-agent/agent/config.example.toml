@@ -194,6 +194,14 @@ retries = false
 scratch_base_dir = "./verify_runs"
 clone_timeout_seconds = 300
 
+# The report verify downloads is named by an issue-body marker, so the staged
+# report must vouch for the issues under verification: its published
+# `scan_manifest.json` has to list each issue with the finding id and
+# vulnfix-key its markers claim. Set to false only for legacy reports
+# published before the manifest existed — the mismatch is then only logged
+# and the resulting verdict is advisory.
+require_report_binding = true
+
 # `repo_aliases` maps a free-form `repo_hint` string to a clonable git URL.
 # The agent never infers URLs: resolution is full-URL-or-alias only. When a
 # hint cannot be resolved, the agent annotates the comments file and the

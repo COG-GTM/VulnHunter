@@ -288,6 +288,13 @@ class VerifyConfig:
     max_event_pages: int = 20
     max_edit_diff_bytes: int = 200_000
     max_edit_total_bytes: int = 5_000_000
+    # CWE-345 report-substitution guard. The scan report verify downloads is
+    # named by an issue-body marker, so the staged report must vouch for the
+    # issues under verification via its published ``scan_manifest.json``
+    # (``verify_resolve.verify_report_binding``). Set false only to verify
+    # legacy reports published before the manifest existed — the binding
+    # failure is then logged and the verdict is advisory.
+    require_report_binding: bool = True
 
 
 @dataclass(frozen=True)
@@ -829,6 +836,15 @@ def load_config(path: str | os.PathLike[str] | None = None) -> AgentConfig:
         max_edit_total_bytes=int(
             _resolve(
                 verify_raw, "verify", "max_edit_total_bytes", kind=int, default=5_000_000
+            )
+        ),
+        require_report_binding=bool(
+            _resolve(
+                verify_raw,
+                "verify",
+                "require_report_binding",
+                kind=bool,
+                default=True,
             )
         ),
     )

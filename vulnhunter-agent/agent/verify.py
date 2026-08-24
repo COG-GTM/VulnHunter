@@ -71,6 +71,7 @@ from .verify_post import (
 )
 from .verify_refs import extract_cross_repo_references
 from .verify_resolve import (
+    ReportBinding,
     ResolveError,
     authorized_token_path_prefixes,
     clone_additional_repo,
@@ -325,6 +326,7 @@ async def run_verify(
                 records[0].markers.results_dir,
                 run_dir / "report",
                 config=config,
+                bindings=_report_bindings(records),
             )
         except ResolveError as exc:
             logger.error("Could not stage report: %s", exc)
@@ -638,6 +640,24 @@ def _enforce_homogeneity(records: list[_FetchedRecord]) -> None:
         "Verify run requires all issues to share the same "
         "(repo, scan_id). Got:\n" + rendered
     )
+
+
+def _report_bindings(records: list[_FetchedRecord]) -> list[ReportBinding]:
+    """Pair each issue with the finding markers it claims.
+
+    ``stage_report`` makes the downloaded report vouch for every pair
+    before the verifier sees it (CWE-345, ``verify_report_binding``).
+    """
+    return [
+        ReportBinding(
+            owner=r.ref.owner,
+            repo=r.ref.repo,
+            number=r.ref.number,
+            finding_id=r.markers.finding_id,
+            vulnfix_key=r.markers.vulnfix_key,
+        )
+        for r in records
+    ]
 
 
 def _target_repo_url(records: list[_FetchedRecord], host: str) -> str:
