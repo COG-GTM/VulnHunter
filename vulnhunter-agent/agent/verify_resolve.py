@@ -22,10 +22,12 @@ exit code 1 without parsing exception messages.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,6 +40,170 @@ logger = logging.getLogger(__name__)
 
 class ResolveError(RuntimeError):
     """Verify-side resolve operation (clone/download) failed."""
+
+
+class ReportBindingError(ResolveError):
+    """The downloaded report is not the one the verified issues came from."""
+
+
+# Producer-side manifest written by ``agent/manifest.py`` into every
+# results directory (``scan_manifest.schema.json``). It is published
+# with the report, so it lives in the reports repo — outside the reach
+# of whoever authored the issue body.
+_MANIFEST_FILENAME = "scan_manifest.json"
+
+# ``https://<host>/<owner>/<repo>/issues/<number>`` — the shape the
+# manifest schema enforces for ``posted_record.url``.
+_ISSUE_URL_RE = re.compile(
+    r"^https://[^/]+/([^/]+)/([^/]+)/issues/(\d+)$", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class ReportBinding:
+    """One issue under verification, as identified by its own markers.
+
+    ``finding_id`` / ``vulnfix_key`` come from the (reconstructed) issue
+    body; ``owner`` / ``repo`` / ``number`` come from the operator-supplied
+    issue URL. Only the latter three are trustworthy, which is exactly why
+    the report has to vouch for the former two — see
+    ``verify_report_binding``.
+    """
+
+    owner: str
+    repo: str
+    number: int
+    finding_id: str
+    vulnfix_key: str
+
+
+def _load_manifest(report_dir: Path, results_dir_name: str) -> dict:
+    manifest_path = report_dir / _MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        raise ReportBindingError(
+            f"Report {results_dir_name!r} has no {_MANIFEST_FILENAME}; cannot "
+            "bind it to the issues under verification. Reports published "
+            "before the manifest existed can only be verified with "
+            "verify.require_report_binding = false."
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReportBindingError(
+            f"Could not read {_MANIFEST_FILENAME} in report "
+            f"{results_dir_name!r}: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise ReportBindingError(
+            f"{_MANIFEST_FILENAME} in report {results_dir_name!r} is not a "
+            "JSON object."
+        )
+    scan_id = str(manifest.get("scan_id") or "")
+    if scan_id != results_dir_name:
+        raise ReportBindingError(
+            f"{_MANIFEST_FILENAME} declares scan_id {scan_id!r} but the "
+            f"downloaded directory is {results_dir_name!r}."
+        )
+    return manifest
+
+
+def _manifest_records(manifest: dict, key: str) -> list[dict]:
+    raw = manifest.get(key)
+    if not isinstance(raw, list):
+        return []
+    return [r for r in raw if isinstance(r, dict)]
+
+
+def _issue_is_recorded(manifest: dict, binding: ReportBinding) -> bool:
+    """True when the manifest says this scan owns this issue number.
+
+    Two producer paths put a finding on an issue: ``posted`` (the scan
+    created the issue, recording its URL) and ``skipped`` (dedup matched
+    an issue an earlier scan created, recording its number).
+    """
+    for record in _manifest_records(manifest, "posted"):
+        if str(record.get("finding_id") or "") != binding.finding_id:
+            continue
+        m = _ISSUE_URL_RE.match(str(record.get("url") or ""))
+        if not m:
+            continue
+        owner, repo, number = m.group(1), m.group(2), int(m.group(3))
+        if (
+            owner.lower() == binding.owner.lower()
+            and repo.lower() == binding.repo.lower()
+            and number == binding.number
+        ):
+            return True
+    for record in _manifest_records(manifest, "skipped"):
+        if str(record.get("finding_id") or "") != binding.finding_id:
+            continue
+        numbers = record.get("matched_issue_numbers")
+        if isinstance(numbers, list) and binding.number in [
+            n for n in numbers if isinstance(n, int)
+        ]:
+            return True
+    return False
+
+
+def verify_report_binding(
+    report_dir: Path,
+    results_dir_name: str,
+    bindings: Sequence[ReportBinding],
+) -> None:
+    """Check the staged report actually produced the issues being verified.
+
+    The report name and the finding markers reach us through the issue
+    body, which anyone able to comment on the issue can author or edit
+    (CWE-345). Rather than trusting them, we make the report — fetched
+    from the operator's publish destination, which the issue author
+    cannot write — vouch for each issue:
+
+    * ``scan_manifest.json`` exists and its ``scan_id`` is the directory
+      we downloaded;
+    * the manifest lists the marker's ``VULN-NNN`` with the marker's
+      ``vulnfix_key`` (so the finding identity is the report's, not the
+      issue author's);
+    * the manifest records that very issue for that finding, either as
+      ``posted`` (URL owner/repo/number match) or as a dedup ``skipped``
+      match on the issue number.
+
+    A substituted report fails the last check: an unrelated scan's
+    manifest never names the issue under review.
+
+    Raises ``ReportBindingError`` (a ``ResolveError``) on the first
+    failure so the orchestrator aborts before the report reaches the
+    verifier.
+    """
+    if not bindings:
+        raise ReportBindingError(
+            f"Refusing to stage report {results_dir_name!r} with no issue to "
+            "bind it to."
+        )
+    manifest = _load_manifest(report_dir, results_dir_name)
+    findings = {
+        str(f.get("id") or ""): f for f in _manifest_records(manifest, "findings")
+    }
+    for binding in bindings:
+        finding = findings.get(binding.finding_id)
+        if finding is None:
+            raise ReportBindingError(
+                f"Issue #{binding.number} claims finding {binding.finding_id}, "
+                f"but report {results_dir_name!r} does not contain it."
+            )
+        expected_key = str(finding.get("vulnfix_key") or "").lower()
+        if expected_key != binding.vulnfix_key.lower():
+            raise ReportBindingError(
+                f"Issue #{binding.number} carries vulnfix-key "
+                f"{binding.vulnfix_key!r} for {binding.finding_id}, but report "
+                f"{results_dir_name!r} records {expected_key!r}."
+            )
+        if not _issue_is_recorded(manifest, binding):
+            raise ReportBindingError(
+                f"Report {results_dir_name!r} does not record issue "
+                f"#{binding.number} on {binding.owner}/{binding.repo} for "
+                f"{binding.finding_id}; the issue's vulnhunt-results-dir "
+                "marker names a report it did not come from."
+            )
 
 
 # Pattern matching a likely git URL (HTTPS or SSH). We only care about
@@ -204,6 +370,7 @@ def stage_report(
     destination_dir: Path,
     *,
     config: AgentConfig,
+    bindings: Sequence[ReportBinding],
 ) -> Path:
     """Download the named scan results and materialize them at ``destination_dir``.
 
@@ -215,21 +382,21 @@ def stage_report(
 
     Returns the local path to the staged report.
 
-    Security / trust boundary (VULN-005, VULN-006 — accepted risk):
+    Security / trust boundary (VULN-005, VULN-006 — CWE-345):
         ``results_dir_name`` and the companion ``vulnfix-key`` /
         ``vulnhunt-finding-id`` markers originate from the issue body, which
-        can be attacker-authored. They are consumed here **without an
-        authenticity binding** to the finding under review, so an actor who
-        controls the issue markers can point verify at an unrelated published
-        report and skew the LLM verdict (CWE-345). This is deliberately NOT
-        enforced in-process: ``--mode=verify`` is a convenience function, and
-        restricting *who may author the issues fed to it* is the
-        responsibility of the party wrapping this container (e.g. an
-        orchestrator that only verifies bot-posted, collaborator-locked
-        issues). Absent that wrapper the verdict is advisory. Do not treat a
-        verify result as authoritative unless the wrapping layer constrains
-        issue authorship. Path traversal via ``results_dir_name`` IS blocked
-        at extraction (VULN-004, ``verify_extract._RE_RESULTS_DIR``).
+        can be attacker-authored: without a binding, an actor who controls
+        the markers can point verify at an unrelated published report and
+        skew the LLM verdict. ``bindings`` closes that path — the staged
+        report's producer-written ``scan_manifest.json`` (published to the
+        operator's reports repo, which the issue author cannot write) must
+        name each issue under verification and agree with its finding
+        markers, or the report is rejected before it reaches the verifier
+        (``verify_report_binding``). Operators verifying pre-manifest legacy
+        reports can downgrade the check to a warning with
+        ``verify.require_report_binding = false``; the verdict is advisory
+        then. Path traversal via ``results_dir_name`` is blocked at
+        extraction (VULN-004, ``verify_extract._RE_RESULTS_DIR``).
     """
     destination_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -250,6 +417,19 @@ def stage_report(
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(downloaded.path, target)
-        return target
     finally:
         downloaded.cleanup()
+
+    try:
+        verify_report_binding(target, results_dir_name, bindings)
+    except ReportBindingError as exc:
+        if config.verify.require_report_binding:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        logger.warning(
+            "Report binding check failed (%s); continuing because "
+            "verify.require_report_binding is false — this verdict is "
+            "advisory only.",
+            exc,
+        )
+    return target
